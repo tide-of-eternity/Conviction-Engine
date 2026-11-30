@@ -1,0 +1,239 @@
+"""
+==============================================================
+  CONVICTION ENGINE v5 — TREASURY-FUNDED CONDITIONAL LEVERAGE
+  (Option C: bonds replace borrowed capital)
+==============================================================
+  Regime rules:
+    VIX < 20  (Calm)    : $95 -> SPY, $5 -> SHY (reserve builds,
+                          earning treasury yield instead of
+                          sitting idle as in V3)
+    VIX 20-28 (Elevated): $100 -> SPY, reserve untouched
+    VIX >= 28 (Stress)  : Liquidate full SHY reserve, combine
+                          with $100 contribution, deploy entirely
+                          into SPXL (3x leveraged S&P 500)
+
+  No borrowing, no interest cost. Leverage is funded purely by
+  rotating an existing asset (treasury reserve) into a leveraged
+  equity instrument at the moment of deployment.
+
+  Benchmark: Standard DCA ($100/month in SPY, no regime)
+
+  Run TWO windows:
+    - Full SPXL-available period (2009-2026)
+    - Robustness window excluding GFC recovery (2012-2026)
+==============================================================
+"""
+
+import yfinance as yf
+import pandas as pd
+import numpy as np
+from scipy.optimize import brentq
+import warnings
+warnings.filterwarnings('ignore')
+
+# ── Parameters ────────────────────────────────────────────────
+MONTHLY_BUDGET = 100
+VIX_CALM_UPPER = 20
+VIX_STRESS     = 28
+RF_ANNUAL      = 0.0247
+
+END_DATE = '2026-06-01'
+
+# ── Helpers ───────────────────────────────────────────────────
+def first_biz_days(price_series, start, end):
+    months = pd.date_range(start=start, end=end, freq='MS')
+    days = []
+    for m in months:
+        mask = (price_series.index.year == m.year) & (price_series.index.month == m.month)
+        subset = price_series[mask]
+        if len(subset) > 0:
+            days.append(subset.index[0])
+    return days
+
+def compute_irr(cashflows, dates):
+    t0 = dates[0]
+    years = np.array([(d - t0).days / 365.25 for d in dates])
+    cfs = np.array(cashflows, dtype=float)
+    def npv(r):
+        return np.sum(cfs / (1 + r) ** years)
+    try:
+        return brentq(npv, -0.99, 100.0, xtol=1e-8)
+    except Exception:
+        return np.nan
+
+def sharpe(monthly_returns, rf_annual=RF_ANNUAL):
+    rf_m = rf_annual / 12
+    excess = np.array(monthly_returns) - rf_m
+    if excess.std() == 0:
+        return np.nan
+    return (excess.mean() / excess.std()) * np.sqrt(12)
+
+def max_drawdown(values):
+    values = np.array(values)
+    peak = np.maximum.accumulate(values)
+    dd = (values - peak) / peak
+    return dd.min()
+
+def latest_price(series, date):
+    avail = series[series.index <= date]
+    if len(avail) == 0:
+        return None
+    return float(avail.iloc[-1])
+
+# ══════════════════════════════════════════════════════════════
+#  BASELINE DCA
+# ══════════════════════════════════════════════════════════════
+def run_dca(spy, start, end):
+    dates = first_biz_days(spy, start, end)
+    shares, vals, port_rets, prev = 0.0, [], [], 0.0
+    for d in dates:
+        if d not in spy.index:
+            continue
+        price = float(spy.loc[d])
+        shares += MONTHLY_BUDGET / price
+        val = shares * price
+        if prev > 0:
+            port_rets.append((val - prev - MONTHLY_BUDGET) / prev)
+        prev = val
+        vals.append(val)
+
+    final_val = shares * float(spy.iloc[-1])
+    contributed = MONTHLY_BUDGET * len(dates)
+    cfs  = [-MONTHLY_BUDGET]*len(dates) + [final_val]
+    cfds = dates + [spy.index[-1]]
+    irr  = compute_irr(cfs, cfds) * 100
+    sr   = sharpe(port_rets)
+    mdd  = max_drawdown(vals) * 100
+    vol  = np.std(port_rets) * np.sqrt(12) * 100
+
+    return {
+        'final_value': final_val, 'irr': irr, 'sharpe': sr,
+        'max_drawdown': mdd, 'volatility': vol,
+        'contributed': contributed, 'months': len(dates),
+        'total_return': (final_val - contributed) / contributed * 100,
+    }
+
+# ══════════════════════════════════════════════════════════════
+#  V5 — TREASURY-FUNDED CONDITIONAL LEVERAGE
+# ══════════════════════════════════════════════════════════════
+def run_v5(spy, vix, spxl, shy, start, end):
+    dates = first_biz_days(spy, start, end)
+
+    spy_sh, shy_sh, spxl_sh = 0.0, 0.0, 0.0
+    vals, port_rets, prev = [], [], 0.0
+    regime_months = {'calm': 0, 'elevated': 0, 'stress': 0}
+    deployment_log = []
+
+    for d in dates:
+        if d not in spy.index or d not in vix.index:
+            continue
+        spy_p  = float(spy.loc[d])
+        v      = float(vix.loc[d])
+        shy_p  = latest_price(shy, d)
+        spxl_p = latest_price(spxl, d)
+
+        if v < VIX_CALM_UPPER:
+            # Calm: $95 -> SPY, $5 -> SHY reserve
+            spy_sh += (MONTHLY_BUDGET - 5) / spy_p
+            if shy_p:
+                shy_sh += 5 / shy_p
+            regime_months['calm'] += 1
+
+        elif v < VIX_STRESS:
+            # Elevated: $100 -> SPY, reserve untouched
+            spy_sh += MONTHLY_BUDGET / spy_p
+            regime_months['elevated'] += 1
+
+        else:
+            # Stress: liquidate SHY reserve, combine with $100, buy SPXL
+            reserve_value = shy_sh * shy_p if shy_p else 0.0
+            total_deploy  = MONTHLY_BUDGET + reserve_value
+            if spxl_p:
+                spxl_sh += total_deploy / spxl_p
+            else:
+                # SPXL not available yet, fall back to SPY
+                spy_sh += total_deploy / spy_p
+            shy_sh = 0.0  # reserve fully liquidated
+            regime_months['stress'] += 1
+            deployment_log.append((d, v, reserve_value, total_deploy))
+
+        spxl_val = spxl_sh * spxl_p if spxl_p else 0.0
+        shy_val  = shy_sh * shy_p if shy_p else 0.0
+        total_val = spy_sh * spy_p + shy_val + spxl_val
+
+        if prev > 0:
+            port_rets.append((total_val - prev - MONTHLY_BUDGET) / prev)
+        prev = total_val
+        vals.append(total_val)
+
+    final_spy_p  = float(spy.iloc[-1])
+    final_shy_p  = float(shy.iloc[-1])
+    final_spxl_p = float(spxl.iloc[-1])
+    final_val = spy_sh*final_spy_p + shy_sh*final_shy_p + spxl_sh*final_spxl_p
+
+    contributed = MONTHLY_BUDGET * len(dates)
+    cfs  = [-MONTHLY_BUDGET]*len(dates) + [final_val]
+    cfds = dates + [spy.index[-1]]
+    irr  = compute_irr(cfs, cfds) * 100
+    sr   = sharpe(port_rets)
+    mdd  = max_drawdown(vals) * 100
+    vol  = np.std(port_rets) * np.sqrt(12) * 100
+
+    return {
+        'final_value': final_val, 'irr': irr, 'sharpe': sr,
+        'max_drawdown': mdd, 'volatility': vol,
+        'contributed': contributed, 'months': len(dates),
+        'total_return': (final_val - contributed) / contributed * 100,
+        'regime_months': regime_months,
+        'deployment_log': deployment_log,
+        'final_spy_val': spy_sh*final_spy_p,
+        'final_shy_val': shy_sh*final_shy_p,
+        'final_spxl_val': spxl_sh*final_spxl_p,
+    }
+
+# ══════════════════════════════════════════════════════════════
+#  RUN
+# ══════════════════════════════════════════════════════════════
+def print_block(title, dca, v5):
+    print("="*62)
+    print(f"  {title}")
+    print("="*62)
+    print(f"  Months: {v5['months']}  |  Contributed: ${v5['contributed']:,.0f}")
+    print(f"  {'Metric':<28} {'BASELINE':>14} {'V5':>14}")
+    print(f"  {'-'*56}")
+    print(f"  {'Final value':<28} {'$'+format(dca['final_value'],',.0f'):>14} {'$'+format(v5['final_value'],',.0f'):>14}")
+    print(f"  {'Total return':<28} {dca['total_return']:>13.1f}% {v5['total_return']:>13.1f}%")
+    print(f"  {'Annualised IRR':<28} {dca['irr']:>13.2f}% {v5['irr']:>13.2f}%")
+    print(f"  {'Sharpe Ratio':<28} {dca['sharpe']:>14.3f} {v5['sharpe']:>14.3f}")
+    print(f"  {'Max drawdown':<28} {dca['max_drawdown']:>13.1f}% {v5['max_drawdown']:>13.1f}%")
+    print(f"  {'Annualised volatility':<28} {dca['volatility']:>13.1f}% {v5['volatility']:>13.1f}%")
+    rm = v5['regime_months']
+    print(f"\n  Regime months -> Calm: {rm['calm']}  Elevated: {rm['elevated']}  Stress: {rm['stress']}")
+    print(f"  Final composition -> SPY: ${v5['final_spy_val']:,.0f}  SHY: ${v5['final_shy_val']:,.0f}  SPXL: ${v5['final_spxl_val']:,.0f}")
+    print("="*62)
+    print()
+
+if __name__ == "__main__":
+    print("Downloading market data (SPY, VIX, SPXL, SHY)...\n")
+
+    spy_full  = yf.download('SPY',  start='1994-01-01', end=END_DATE, auto_adjust=True, progress=False)['Close'].squeeze()
+    vix_full  = yf.download('^VIX', start='1994-01-01', end=END_DATE, auto_adjust=True, progress=False)['Close'].squeeze()
+    spxl_full = yf.download('SPXL', start='2008-11-01', end=END_DATE, auto_adjust=True, progress=False)['Close'].squeeze()
+    shy_full  = yf.download('SHY',  start='2002-07-01', end=END_DATE, auto_adjust=True, progress=False)['Close'].squeeze()
+
+    # ── Test 1: Full SPXL-available period (2009-2026) ──
+    start1 = '2009-01-01'
+    dca1 = run_dca(spy_full, start1, END_DATE)
+    v5_1 = run_v5(spy_full, vix_full, spxl_full, shy_full, start1, END_DATE)
+    print_block("V5 — FULL PERIOD (2009-2026, includes GFC recovery)", dca1, v5_1)
+
+    # ── Test 2: Robustness window (2012-2026) ──
+    start2 = '2012-01-01'
+    dca2 = run_dca(spy_full, start2, END_DATE)
+    v5_2 = run_v5(spy_full, vix_full, spxl_full, shy_full, start2, END_DATE)
+    print_block("V5 — ROBUSTNESS WINDOW (2012-2026, excludes GFC recovery)", dca2, v5_2)
+
+    print("Stress deployment log (robustness window):")
+    print(f"{'Date':<12} {'VIX':>6} {'Reserve liquidated':>20} {'Total deployed to SPXL':>24}")
+    for d, v, reserve, total in v5_2['deployment_log']:
+        print(f"{d.date()}  {v:6.2f}  ${reserve:>17,.2f}  ${total:>21,.2f}")
