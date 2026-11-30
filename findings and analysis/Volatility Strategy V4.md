@@ -10,7 +10,7 @@ The backtest runs from January 2012 through May 2026, with 173 monthly contribut
 
 ### Visualization
 
-![VIX Regime 3.0](https://github.com/tide-of-eternity/Conviction-Engine/blob/main/outputs/VIX%20Regime%20continuous%20tier%20v3.pdf)
+![VIX Regime 4.0](https://github.com/tide-of-eternity/Conviction-Engine/blob/main/outputs/Conditional%20leverage%20v4b.pdf)
 
 ### Results
 
