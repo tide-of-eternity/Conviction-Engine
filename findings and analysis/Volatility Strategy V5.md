@@ -19,7 +19,7 @@ The full window runs from January 2009 through May 2026. The robustness run star
 
 ### Visualization
 
-![VIX Regime 3.0](https://github.com/tide-of-eternity/Conviction-Engine/blob/main/outputs/VIX%20Regime%20continuous%20tier%20v3.pdf)
+![VIX Regime 5.0](https://github.com/tide-of-eternity/Conviction-Engine/blob/main/outputs/Conditional%20leverage%20v5.pdf)
 
 ### Results
 
