@@ -12,7 +12,7 @@ The sweep tests seven calm-month SHY contributions from \$5 to \$95. The dashboa
 
 ### Visualization
 
-[V6 \$5 reserve and SPXL exit dashboard](outputs/v6_dashboard.html)
+![VIX Regime 3.0](https://github.com/tide-of-eternity/Conviction-Engine/blob/main/outputs/VIX%20Regime%20continuous%20tier%20v3.pdf)
 
 ### Results
 
